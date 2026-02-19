@@ -18,8 +18,8 @@ from app.agent import app_graph
 
 # Legacy / Utils
 try:
-    from dotenv import load_dotenv
-    load_dotenv()
+    from dotenv import load_dotenv, find_dotenv
+    load_dotenv(find_dotenv(usecwd=True))
 except Exception:
     pass
 
