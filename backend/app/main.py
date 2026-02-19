@@ -1,19 +1,19 @@
 """
 AI Codebase Assistant - FastAPI Server
-Refactored with Async and LangGraph Agent (No Redis)
+Chat Interface Backend (Context Aware)
 """
 from __future__ import annotations
 
 import os
 import asyncio
-from typing import List
+from typing import List, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 # LangChain / Agent
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, AIMessage, BaseMessage
 from app.agent import app_graph
 
 # Legacy / Utils
@@ -30,8 +30,8 @@ from app.indexer import build_index
 
 app = FastAPI(
     title="AI Codebase Assistant",
-    description="Agent-based code search and Q&A system (LangGraph)",
-    version="2.0.0"
+    description="Agent-based code search and Q&A system (Chat Interface)",
+    version="2.1.0"
 )
 
 app.add_middleware(
@@ -57,8 +57,12 @@ class SearchResult(BaseModel):
     text: str
     score: float
 
-class QARequest(BaseModel):
-    question: str
+class ChatMessage(BaseModel):
+    role: str  # "user" or "assistant"
+    content: str
+
+class ChatRequest(BaseModel):
+    messages: List[ChatMessage]
     top_k: int = 6
 
 class SourceItem(BaseModel):
@@ -68,8 +72,7 @@ class SourceItem(BaseModel):
     end_line: int
     id: str
 
-class QAResponse(BaseModel):
-    query: str
+class ChatResponse(BaseModel):
     answer: str
     sources: List[SourceItem]
 
@@ -87,8 +90,8 @@ async def root():
     return {
         "status": "ok",
         "service": "AI Codebase Assistant",
-        "version": "2.0.0",
-        "mode": "Agent + Async (No Cache)"
+        "version": "2.1.0",
+        "mode": "Chat Agent"
     }
 
 
@@ -99,7 +102,6 @@ async def search(request: SearchRequest):
     """
     loop = asyncio.get_running_loop()
     try:
-        # Run blocking search in thread pool
         results = await loop.run_in_executor(
             None, 
             lambda: search_code(request.query, top_k=request.top_k)
@@ -109,24 +111,30 @@ async def search(request: SearchRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/ask", response_model=QAResponse)
-async def ask(request: QARequest):
+@app.post("/chat", response_model=ChatResponse)
+async def chat(request: ChatRequest):
     """
-    Ask a question using LangGraph Agent
+    Chat with the codebase (Context Aware)
+    Accepts full conversation history
     """
     try:
-        # Input state: just the user message
-        inputs = {"messages": [HumanMessage(content=request.question)]}
+        # 1. Convert frontend messages to LangChain messages
+        lc_messages: List[BaseMessage] = []
+        for msg in request.messages:
+            if msg.role == "user":
+                lc_messages.append(HumanMessage(content=msg.content))
+            elif msg.role == "assistant":
+                lc_messages.append(AIMessage(content=msg.content))
         
-        # Invoke graph asynchronously
+        # 2. Invoke Agent with history
+        inputs = {"messages": lc_messages}
         result_state = await app_graph.ainvoke(inputs)
         
-        # Extract answer from the last message (AIMessage)
+        # 3. Extract answer
         final_msg = result_state["messages"][-1]
         answer_text = final_msg.content
         
-        # Extract sources from state (we stored 'docs' in retrieve_node)
-        # Note: 'docs' is a list of dicts from retrieve.py
+        # 4. Extract sources
         raw_docs = result_state.get("docs", [])
         sources = []
         for i, doc in enumerate(raw_docs):
@@ -138,8 +146,7 @@ async def ask(request: QARequest):
                 id=doc.get("id", "")
             ))
             
-        return QAResponse(
-            query=request.question,
+        return ChatResponse(
             answer=answer_text,
             sources=sources
         )
@@ -152,9 +159,6 @@ async def ask(request: QARequest):
 
 @app.post("/clone")
 async def clone(request: CloneRequest):
-    """
-    Clone a git repository (Async wrapper)
-    """
     loop = asyncio.get_running_loop()
     try:
         path = await loop.run_in_executor(None, lambda: clone_repo(request.repo_url))
@@ -165,16 +169,10 @@ async def clone(request: CloneRequest):
 
 @app.post("/index")
 async def index(request: IndexRequest):
-    """
-    Build vector index (Async wrapper)
-    """
     if not os.getenv("OPENAI_API_KEY"):
         raise HTTPException(status_code=500, detail="OPENAI_API_KEY not set")
-    
     loop = asyncio.get_running_loop()
     try:
-        # build_index is heavy, ideally run in background task (Celery/RQ)
-        # For now, thread pool prevents blocking the main loop
         await loop.run_in_executor(None, lambda: build_index(request.repo_name))
         return {"status": "success", "repo": request.repo_name}
     except FileNotFoundError:
